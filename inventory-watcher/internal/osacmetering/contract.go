@@ -160,6 +160,14 @@ func (d UsageData) MeterName() string {
 	return "inference"
 }
 
+// UserID returns the end-user identifier dimension if present.
+func (d UsageData) UserID() string {
+	if v := d.BillingDimensions["user_id"]; v != "" {
+		return v
+	}
+	return d.BillingDimensions["user"]
+}
+
 // ToMeteringEntry maps a normalized OSAC v1 usage event into a Cost Management
 // metering_entries row. Negative quantities are preserved as signed values so
 // additive corrections adjust period totals and rating output.
@@ -169,6 +177,7 @@ func (n *NormalizedUsage) ToMeteringEntry() inventory.MeteringEntry {
 		ResourceID:   n.Envelope.Data.ResourceID,
 		TenantID:     n.Envelope.Data.EffectiveTenantID(),
 		ProjectID:    n.Envelope.Data.EffectiveProjectID(),
+		UserID:       n.Envelope.Data.UserID(),
 		InstanceType: n.Envelope.Data.InstanceType(),
 		CatalogItem:  n.Envelope.Data.CatalogItem(),
 		MeterName:    n.Envelope.Data.MeterName(),

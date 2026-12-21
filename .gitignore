@@ -90,6 +90,7 @@ inventory-watcher/consumer
 inventory-watcher/maas-simulator
 inventory-watcher/event-replayer
 inventory-watcher/osac-request-generator
+inventory-watcher/demo-generator
 *.exe
 *.test
 *.prof
