@@ -243,7 +243,8 @@ func TestParseRawEvent_InferenceUsage(t *testing.T) {
 			},
 			"billing_dimensions": {
 				"model": "llama-3-70b",
-				"project": "proj-llm"
+				"project": "proj-llm",
+				"user_id": "alice@example.com"
 			}
 		}
 	}`)
@@ -256,7 +257,7 @@ func TestParseRawEvent_InferenceUsage(t *testing.T) {
 		t.Errorf("unexpected defaults: meter=%q semantics=%q", got.Envelope.Data.Meter, got.Envelope.Data.Usage.Semantics)
 	}
 	entry := got.ToMeteringEntry()
-	if entry.TenantID != "acct-ai" || entry.ProjectID != "proj-llm" || entry.MeterName != "inference" || entry.Value != 1500 {
+	if entry.TenantID != "acct-ai" || entry.ProjectID != "proj-llm" || entry.UserID != "alice@example.com" || entry.MeterName != "inference" || entry.Value != 1500 {
 		t.Errorf("unexpected inference entry: %+v", entry)
 	}
 }

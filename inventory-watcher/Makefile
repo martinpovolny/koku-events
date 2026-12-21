@@ -5,6 +5,7 @@ OAPI_CODEGEN = go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen
 build: generate
 	go build -o inventory-watcher ./cmd/consumer/
 	go build -o maas-simulator ./cmd/maas-simulator/
+	go build -o demo-generator ./cmd/demo-generator/
 
 generate:
 	$(OAPI_CODEGEN) --config=oapi-codegen.yaml ../docs/openapi.yaml
@@ -30,4 +31,4 @@ validate-spec:
 	python3 -c "from openapi_spec_validator import validate; import yaml; validate(yaml.safe_load(open('../docs/openapi.yaml'))); print('OpenAPI spec valid')"
 
 clean:
-	rm -f inventory-watcher maas-simulator
+	rm -f inventory-watcher maas-simulator demo-generator

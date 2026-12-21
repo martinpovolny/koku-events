@@ -420,3 +420,24 @@ func TestApplyRate_NegativeCorrections(t *testing.T) {
 		t.Errorf("per-event tiered negative correction: got %v, want -5.0", got)
 	}
 }
+
+func TestDefaultMemoryGibSecondsTierMath(t *testing.T) {
+	// Guard against 3600x unit mismatch: 20 GiB-hr free, next 100 GiB-hr @ $0.08/GiB-hr,
+	// remainder @ $0.07/GiB-hr. For 1 GiB over 150 hours (540,000 GiB-seconds):
+	// 20*0 + 100*0.08 + 30*0.07 = $10.10 (NOT $36,360).
+	perHour := func(r float64) decimal.Decimal { return d(r).Div(d(3600)) }
+	rate := inventory.RateRecord{
+		TierMode:   "cumulative",
+		TierPeriod: "monthly",
+		Tiers: []inventory.Tier{
+			{UpTo: ptr(20 * 3600), PricePerUnit: decimal.Zero},
+			{UpTo: ptr(120 * 3600), PricePerUnit: perHour(0.08)},
+			{UpTo: nil, PricePerUnit: perHour(0.07)},
+		},
+	}
+	got := ApplyRateCumulative(150*3600, 0, rate).Round(4)
+	want := d(10.10).Round(4)
+	if !got.Equal(want) {
+		t.Fatalf("150 GiB-hours cost = %v, want %v", got, want)
+	}
+}

@@ -521,8 +521,8 @@ func SeedDefaultRates(ctx context.Context, store *inventory.Store, logger *slog.
 	}
 
 	freeTier1M := 1_000_000.0
-	freeTier20GiB := 20.0
-	paidTier120GiB := 120.0
+	freeTier20GiBHours := 20.0 * 3600.0
+	paidTier120GiBHours := 120.0 * 3600.0
 	d := decimal.NewFromFloat
 	perHour := func(rate float64) decimal.Decimal { return d(rate).Div(d(3600)) }
 	perMillion := func(rate float64) decimal.Decimal { return d(rate).Div(d(1_000_000)) }
@@ -531,7 +531,7 @@ func SeedDefaultRates(ctx context.Context, store *inventory.Store, logger *slog.
 	defaults := []inventory.RateRecord{
 		{ResourceType: "compute_instance", MeterName: "vm_uptime_seconds", KokuMetric: "vm_cost_per_hour", CostType: "Infrastructure", PricePerUnit: perHour(0.01), Currency: "USD", EffectiveFrom: now},
 		{ResourceType: "compute_instance", MeterName: "vm_cpu_core_seconds", KokuMetric: "cpu_core_request_per_hour", CostType: "Supplementary", PricePerUnit: perHour(0.005), Currency: "USD", EffectiveFrom: now},
-		{ResourceType: "compute_instance", MeterName: "vm_memory_gib_seconds", KokuMetric: "memory_gb_request_per_hour", CostType: "Supplementary", PricePerUnit: decimal.Zero, Currency: "USD", TierMode: "cumulative", TierPeriod: "monthly", Tiers: []inventory.Tier{{UpTo: &freeTier20GiB, PricePerUnit: decimal.Zero}, {UpTo: &paidTier120GiB, PricePerUnit: d(0.08)}, {UpTo: nil, PricePerUnit: d(0.07)}}, Description: "First 20 GiB free/month, then graduated", EffectiveFrom: now},
+		{ResourceType: "compute_instance", MeterName: "vm_memory_gib_seconds", KokuMetric: "memory_gb_request_per_hour", CostType: "Supplementary", PricePerUnit: decimal.Zero, Currency: "USD", TierMode: "cumulative", TierPeriod: "monthly", Tiers: []inventory.Tier{{UpTo: &freeTier20GiBHours, PricePerUnit: decimal.Zero}, {UpTo: &paidTier120GiBHours, PricePerUnit: perHour(0.08)}, {UpTo: nil, PricePerUnit: perHour(0.07)}}, Description: "First 20 GiB-hours free/month, then graduated ($0.08/$0.07 per GiB-hr)", EffectiveFrom: now},
 		{ResourceType: "cluster", MeterName: "cluster_uptime_seconds", KokuMetric: "cluster_cost_per_hour", CostType: "Infrastructure", PricePerUnit: perHour(0.50), Currency: "USD", EffectiveFrom: now},
 		{ResourceType: "cluster", MeterName: "cluster_worker_node_seconds", KokuMetric: "node_cost_per_hour", CostType: "Infrastructure", PricePerUnit: perHour(0.10), Currency: "USD", EffectiveFrom: now},
 		{ResourceType: "model", MeterName: "maas_tokens_in", KokuMetric: "", CostType: "Supplementary", PricePerUnit: decimal.Zero, Currency: "USD", TierMode: "cumulative", TierPeriod: "monthly", Tiers: []inventory.Tier{{UpTo: &freeTier1M, PricePerUnit: decimal.Zero}, {UpTo: nil, PricePerUnit: perMillion(0.50)}}, Description: "First 1M tokens free/month, then $0.50/M", EffectiveFrom: now},
