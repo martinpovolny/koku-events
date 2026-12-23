@@ -476,7 +476,7 @@ DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name = 'kafka_dead_letters'
+        WHERE table_schema = current_schema() AND table_name = 'kafka_dead_letters'
           AND column_name = 'record_key' AND data_type = 'text'
     ) THEN
         ALTER TABLE kafka_dead_letters
@@ -2303,9 +2303,9 @@ func (s *Store) PipelineSummary(ctx context.Context) (*PipelineSummary, error) {
 	var ps PipelineSummary
 	err := s.db.QueryRow(ctx, `
 		SELECT
-			(SELECT n_live_tup::int FROM pg_stat_user_tables WHERE relname = 'raw_events'),
-			(SELECT n_live_tup::int FROM pg_stat_user_tables WHERE relname = 'metering_entries'),
-			(SELECT n_live_tup::int FROM pg_stat_user_tables WHERE relname = 'cost_entries'),
+			COALESCE((SELECT n_live_tup::int FROM pg_stat_user_tables WHERE schemaname = current_schema() AND relname = 'raw_events'), 0),
+			COALESCE((SELECT n_live_tup::int FROM pg_stat_user_tables WHERE schemaname = current_schema() AND relname = 'metering_entries'), 0),
+			COALESCE((SELECT n_live_tup::int FROM pg_stat_user_tables WHERE schemaname = current_schema() AND relname = 'cost_entries'), 0),
 			(SELECT count(*)::int FROM rates),
 			(SELECT count(*)::int FROM inventory_compute_instance WHERE deleted_at IS NULL),
 			(SELECT count(*)::int FROM inventory_cluster WHERE deleted_at IS NULL),
@@ -2395,7 +2395,7 @@ func (s *Store) GetSizingStats(ctx context.Context) SizingStats {
 	rows, err := s.db.Query(ctx, `
 		SELECT relname, n_live_tup, pg_relation_size(relid)
 		FROM pg_stat_user_tables
-		WHERE relname IN (`+tables+`)`)
+		WHERE schemaname = current_schema() AND relname IN (`+tables+`)`)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
