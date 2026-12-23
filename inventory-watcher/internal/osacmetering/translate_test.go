@@ -221,6 +221,35 @@ func TestParseRawEvent_AllSixOSACResourceTypes(t *testing.T) {
 	}
 }
 
+func TestUsageData_CatalogItemDoesNotFallBackToTemplate(t *testing.T) {
+	// F4: template-only VMs omit billing_dimensions["catalog"] intentionally;
+	// CatalogItem() must stay empty while Template() captures the template.
+	templateOnly := UsageData{
+		BillingDimensions: map[string]string{
+			"template": "rhel-9-standard-tpl",
+		},
+	}
+	if got := templateOnly.CatalogItem(); got != "" {
+		t.Errorf("template-only CatalogItem() = %q, want empty", got)
+	}
+	if got := templateOnly.Template(); got != "rhel-9-standard-tpl" {
+		t.Errorf("Template() = %q, want rhel-9-standard-tpl", got)
+	}
+
+	withCatalog := UsageData{
+		BillingDimensions: map[string]string{
+			"catalog":  "gold-vm-4c",
+			"template": "rhel-9-standard-tpl",
+		},
+	}
+	if got := withCatalog.CatalogItem(); got != "gold-vm-4c" {
+		t.Errorf("CatalogItem() = %q, want gold-vm-4c", got)
+	}
+	if got := withCatalog.Template(); got != "rhel-9-standard-tpl" {
+		t.Errorf("Template() = %q, want rhel-9-standard-tpl", got)
+	}
+}
+
 func TestParseRawEvent_InferenceUsage(t *testing.T) {
 	raw := []byte(`{
 		"specversion": "1.0",

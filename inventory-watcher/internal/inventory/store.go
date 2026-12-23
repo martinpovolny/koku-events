@@ -495,8 +495,31 @@ CREATE INDEX IF NOT EXISTS idx_ce_created_at_period ON cost_entries (created_at,
 ALTER TABLE metering_entries ADD COLUMN IF NOT EXISTS deployment TEXT NOT NULL DEFAULT '';
 ALTER TABLE metering_entries ADD COLUMN IF NOT EXISTS cluster_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE metering_entries ADD COLUMN IF NOT EXISTS billing_dimensions JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE metering_entries ADD COLUMN IF NOT EXISTS template TEXT NOT NULL DEFAULT '';
 
--- Versioned daily rollup contract view for Koku pull export (G5 / D10 / D15)
+-- PRD-COST-8021 catalog sync & unified catalog rating evolutions (S2 / S3)
+ALTER TABLE inventory_catalog_item ADD COLUMN IF NOT EXISTS osac_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE inventory_catalog_item ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE cost_entries ADD COLUMN IF NOT EXISTS catalog_item_uuid TEXT NOT NULL DEFAULT '';
+ALTER TABLE cost_entries ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE cost_entries ADD COLUMN IF NOT EXISTS catalog_rate_uuid TEXT NOT NULL DEFAULT '';
+ALTER TABLE cost_entries ADD COLUMN IF NOT EXISTS cost_type TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS monthly_sku_presence (
+    billing_month     DATE NOT NULL,
+    tenant_id         TEXT NOT NULL,
+    resource_type     TEXT NOT NULL,
+    resource_id       TEXT NOT NULL,
+    catalog_item_uuid TEXT NOT NULL,
+    net_quantity      NUMERIC(24, 6) NOT NULL DEFAULT 0,
+    charged_amount    NUMERIC(18, 10) NOT NULL DEFAULT 0,
+    currency          TEXT NOT NULL DEFAULT 'USD',
+    rate_uuid         TEXT NOT NULL DEFAULT '',
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (billing_month, tenant_id, resource_type, resource_id, catalog_item_uuid)
+);
+
+-- Versioned daily rollup contract view for Koku pull export (G5 / D10 / D15 / COST-8021)
 CREATE OR REPLACE VIEW v1_daily_cost_rollup AS
 SELECT
     (ce.period_start AT TIME ZONE 'UTC')::date AS usage_date,
@@ -535,7 +558,7 @@ SELECT
         ''
     ), '') AS cluster_id,
     NULLIF(COALESCE(me.deployment, ''), '') AS deployment,
-    COALESCE(NULLIF(r.cost_type, ''), 'Infrastructure') AS cost_type,
+    COALESCE(NULLIF(ce.cost_type, ''), NULLIF(r.cost_type, ''), 'Infrastructure') AS cost_type,
     SUM(ce.metered_value) AS usage_amount,
     COALESCE(me.unit, '') AS unit,
     SUM(ce.cost_amount) AS cost_amount,
@@ -549,7 +572,9 @@ SELECT
         || CASE WHEN jsonb_typeof(im.labels) = 'object' THEN im.labels ELSE '{}'::jsonb END
         || CASE WHEN jsonb_typeof(me.billing_dimensions) = 'object' THEN me.billing_dimensions ELSE '{}'::jsonb END
     ) AS tags,
-    COUNT(ce.id) AS entry_count
+    COUNT(ce.id) AS entry_count,
+    NULLIF(ce.catalog_item_uuid, '') AS catalog_item_uuid,
+    NULLIF(ce.billing_mode, '') AS billing_mode
 FROM cost_entries ce
 LEFT JOIN metering_entries me ON me.id = ce.metering_entry_id
 LEFT JOIN rates r ON r.id = ce.rate_id
@@ -563,7 +588,7 @@ LEFT JOIN inventory_bare_metal_instance ibm
     ON ce.resource_type IN ('bare_metal', 'bare_metal_instance') AND ibm.instance_id = ce.resource_id
 LEFT JOIN inventory_model im
     ON ce.resource_type IN ('model', 'maas_inference') AND im.model_id = ce.resource_id
-GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20;
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 22, 23;
 `
 
 // ErrReceiptCollision means a producer reused an event identity for different
@@ -634,10 +659,10 @@ func normalizeBillingDimensionsJSON(raw json.RawMessage) json.RawMessage {
 func (s *Store) InsertMeteringEntry(ctx context.Context, entry MeteringEntry) error {
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO metering_entries
-			(raw_event_id, resource_type, resource_id, tenant_id, project_id, user_id, instance_type, catalog_item, deployment, cluster_id, billing_dimensions, meter_name, value, unit, period_start, period_end)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			(raw_event_id, resource_type, resource_id, tenant_id, project_id, user_id, instance_type, catalog_item, template, deployment, cluster_id, billing_dimensions, meter_name, value, unit, period_start, period_end)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 	`, entry.RawEventID, entry.ResourceType, entry.ResourceID, entry.TenantID,
-		entry.ProjectID, entry.UserID, entry.InstanceType, entry.CatalogItem,
+		entry.ProjectID, entry.UserID, entry.InstanceType, entry.CatalogItem, entry.Template,
 		entry.Deployment, entry.ClusterID, normalizeBillingDimensionsJSON(entry.BillingDimensions),
 		entry.MeterName, entry.Value, entry.Unit, entry.PeriodStart, entry.PeriodEnd)
 
@@ -655,18 +680,18 @@ func (s *Store) InsertMeteringEntryBatch(ctx context.Context, entries []Metering
 		return s.InsertMeteringEntry(ctx, entries[0])
 	}
 
-	query := "INSERT INTO metering_entries (raw_event_id, resource_type, resource_id, tenant_id, project_id, user_id, instance_type, catalog_item, deployment, cluster_id, billing_dimensions, meter_name, value, unit, period_start, period_end) VALUES "
-	args := make([]interface{}, 0, len(entries)*16)
+	query := "INSERT INTO metering_entries (raw_event_id, resource_type, resource_id, tenant_id, project_id, user_id, instance_type, catalog_item, template, deployment, cluster_id, billing_dimensions, meter_name, value, unit, period_start, period_end) VALUES "
+	args := make([]interface{}, 0, len(entries)*17)
 	for i, e := range entries {
 		if i > 0 {
 			query += ", "
 		}
-		base := i * 16
-		query += fmt.Sprintf("($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
-			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8,
-			base+9, base+10, base+11, base+12, base+13, base+14, base+15, base+16)
+		base := i * 17
+		query += fmt.Sprintf("($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9,
+			base+10, base+11, base+12, base+13, base+14, base+15, base+16, base+17)
 		args = append(args, e.RawEventID, e.ResourceType, e.ResourceID,
-			e.TenantID, e.ProjectID, e.UserID, e.InstanceType, e.CatalogItem,
+			e.TenantID, e.ProjectID, e.UserID, e.InstanceType, e.CatalogItem, e.Template,
 			e.Deployment, e.ClusterID, normalizeBillingDimensionsJSON(e.BillingDimensions),
 			e.MeterName, e.Value, e.Unit, e.PeriodStart, e.PeriodEnd)
 	}
@@ -1183,22 +1208,26 @@ func (s *Store) ListAllInstanceTypes(ctx context.Context) ([]InstanceTypeRecord,
 	return results, rows.Err()
 }
 
-// UpsertCatalogItem inserts or updates a catalog item (SKU definition).
+// UpsertCatalogItem inserts or updates a catalog item (SKU definition) and
+// clears deleted_at if a previously tombstoned ID reappears.
 func (s *Store) UpsertCatalogItem(ctx context.Context, rec CatalogItemRecord) error {
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO inventory_catalog_item
-			(catalog_item_id, item_type, name, title, description, template, published, tenant, last_updated)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+			(catalog_item_id, item_type, name, title, description, template, published, tenant, osac_version, deleted_at, last_updated)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NOW())
 		ON CONFLICT (catalog_item_id) DO UPDATE SET
+			item_type = EXCLUDED.item_type,
 			name = EXCLUDED.name,
 			title = EXCLUDED.title,
 			description = EXCLUDED.description,
 			template = EXCLUDED.template,
 			published = EXCLUDED.published,
 			tenant = EXCLUDED.tenant,
+			osac_version = EXCLUDED.osac_version,
+			deleted_at = NULL,
 			last_updated = NOW()
 	`, rec.CatalogItemID, rec.ItemType, rec.Name, rec.Title, rec.Description,
-		rec.Template, rec.Published, rec.Tenant)
+		rec.Template, rec.Published, rec.Tenant, rec.OSACVersion)
 
 	if err != nil {
 		return fmt.Errorf("upsert catalog item %s: %w", rec.CatalogItemID, err)
@@ -1207,13 +1236,58 @@ func (s *Store) UpsertCatalogItem(ctx context.Context, rec CatalogItemRecord) er
 	return nil
 }
 
-// ListAllCatalogItems returns all catalog items ordered by item_type and name.
-func (s *Store) ListAllCatalogItems(ctx context.Context) ([]CatalogItemRecord, error) {
+// MarkMissingCatalogItemsDeleted tombstones any active inventory_catalog_item
+// rows of itemType whose catalog_item_id is absent from activeIDs. Callers must
+// only invoke this after a successful authoritative snapshot list from OSAC.
+func (s *Store) MarkMissingCatalogItemsDeleted(ctx context.Context, itemType string, activeIDs []string) ([]string, error) {
+	if activeIDs == nil {
+		activeIDs = []string{}
+	}
 	rows, err := s.db.Query(ctx, `
-		SELECT catalog_item_id, item_type, name, title, description, template, published, tenant, last_updated
+		UPDATE inventory_catalog_item
+		SET deleted_at = NOW(), last_updated = NOW()
+		WHERE item_type = $1
+		  AND deleted_at IS NULL
+		  AND NOT (catalog_item_id = ANY($2::text[]))
+		RETURNING catalog_item_id
+	`, itemType, activeIDs)
+	if err != nil {
+		return nil, fmt.Errorf("mark missing catalog items deleted (%s): %w", itemType, err)
+	}
+	defer rows.Close()
+
+	var deleted []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		deleted = append(deleted, id)
+	}
+	return deleted, rows.Err()
+}
+
+// ListAllCatalogItems returns active (non-deleted) catalog items ordered by item_type and name.
+func (s *Store) ListAllCatalogItems(ctx context.Context) ([]CatalogItemRecord, error) {
+	return s.listCatalogItems(ctx, false)
+}
+
+// ListCatalogItemsIncludingDeleted returns all catalog items including tombstones for export/sync.
+func (s *Store) ListCatalogItemsIncludingDeleted(ctx context.Context) ([]CatalogItemRecord, error) {
+	return s.listCatalogItems(ctx, true)
+}
+
+func (s *Store) listCatalogItems(ctx context.Context, includeDeleted bool) ([]CatalogItemRecord, error) {
+	q := `
+		SELECT catalog_item_id, item_type, name, title, description, template, published, tenant, osac_version, deleted_at, last_updated
 		FROM inventory_catalog_item
-		ORDER BY item_type, name
-	`)
+	`
+	if !includeDeleted {
+		q += ` WHERE deleted_at IS NULL`
+	}
+	q += ` ORDER BY item_type, name, catalog_item_id`
+
+	rows, err := s.db.Query(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -1223,7 +1297,7 @@ func (s *Store) ListAllCatalogItems(ctx context.Context) ([]CatalogItemRecord, e
 	for rows.Next() {
 		var r CatalogItemRecord
 		if err := rows.Scan(&r.CatalogItemID, &r.ItemType, &r.Name, &r.Title, &r.Description,
-			&r.Template, &r.Published, &r.Tenant, &r.LastUpdated); err != nil {
+			&r.Template, &r.Published, &r.Tenant, &r.OSACVersion, &r.DeletedAt, &r.LastUpdated); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -1437,7 +1511,7 @@ func (s *Store) FindRate(ctx context.Context, tenantID, resourceType, catalogIte
 func (s *Store) UnratedMeteringEntries(ctx context.Context, limit int) ([]MeteringEntry, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, raw_event_id, resource_type, resource_id, tenant_id,
-		       project_id, user_id, instance_type, catalog_item, meter_name, value, unit, period_start, period_end
+		       project_id, user_id, instance_type, catalog_item, template, meter_name, value, unit, period_start, period_end
 		FROM metering_entries
 		WHERE rated_at IS NULL
 		ORDER BY id
@@ -1452,7 +1526,7 @@ func (s *Store) UnratedMeteringEntries(ctx context.Context, limit int) ([]Meteri
 	for rows.Next() {
 		var r MeteringEntry
 		if err := rows.Scan(&r.ID, &r.RawEventID, &r.ResourceType, &r.ResourceID,
-			&r.TenantID, &r.ProjectID, &r.UserID, &r.InstanceType, &r.CatalogItem, &r.MeterName, &r.Value, &r.Unit, &r.PeriodStart, &r.PeriodEnd); err != nil {
+			&r.TenantID, &r.ProjectID, &r.UserID, &r.InstanceType, &r.CatalogItem, &r.Template, &r.MeterName, &r.Value, &r.Unit, &r.PeriodStart, &r.PeriodEnd); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -1485,6 +1559,29 @@ func (s *Store) AllActiveRates(ctx context.Context, at time.Time) ([]RateRecord,
 	}
 	defer rows.Close()
 
+	return scanRates(rows)
+}
+
+// AllRates returns all rate definitions ordered so tenant-specific and newer
+// rates take precedence when filtered in-memory by entry PeriodStart (F5).
+func (s *Store) AllRates(ctx context.Context) ([]RateRecord, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, tenant_id, resource_type, catalog_item, instance_type, meter_name, koku_metric, cost_type,
+		       price_per_unit, currency, tiers, tier_mode, tier_period, description, rule_name, effective_from, effective_to
+		FROM rates
+		ORDER BY resource_type, meter_name,
+		         CASE WHEN tenant_id IS NOT NULL AND tenant_id != '' THEN 0 ELSE 1 END,
+		         effective_from DESC, id DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	return scanRates(rows)
+}
+
+func scanRates(rows pgx.Rows) ([]RateRecord, error) {
 	var results []RateRecord
 	for rows.Next() {
 		var r RateRecord
@@ -1551,19 +1648,21 @@ func (s *Store) InsertCostEntryBatch(ctx context.Context, entries []CostEntry) e
 		return s.InsertCostEntry(ctx, entries[0])
 	}
 
-	query := "INSERT INTO cost_entries (metering_entry_id, rate_id, tenant_id, project_id, user_id, resource_type, resource_id, meter_name, metered_value, cost_amount, currency, period_start, period_end) VALUES "
-	args := make([]interface{}, 0, len(entries)*13)
+	query := "INSERT INTO cost_entries (metering_entry_id, rate_id, tenant_id, project_id, user_id, resource_type, resource_id, meter_name, metered_value, cost_amount, currency, period_start, period_end, catalog_item_uuid, billing_mode, catalog_rate_uuid, cost_type) VALUES "
+	args := make([]interface{}, 0, len(entries)*17)
 	for i, e := range entries {
 		if i > 0 {
 			query += ", "
 		}
-		base := i * 13
-		query += fmt.Sprintf("($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+		base := i * 17
+		query += fmt.Sprintf("($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
 			base+1, base+2, base+3, base+4, base+5, base+6, base+7,
-			base+8, base+9, base+10, base+11, base+12, base+13)
+			base+8, base+9, base+10, base+11, base+12, base+13,
+			base+14, base+15, base+16, base+17)
 		args = append(args, e.MeteringEntryID, e.RateID, e.TenantID, e.ProjectID, e.UserID,
 			e.ResourceType, e.ResourceID, e.MeterName, e.MeteredValue,
-			e.CostAmount, e.Currency, e.PeriodStart, e.PeriodEnd)
+			e.CostAmount, e.Currency, e.PeriodStart, e.PeriodEnd,
+			e.CatalogItemUUID, e.BillingMode, e.CatalogRateUUID, e.CostType)
 	}
 	_, err := s.db.Exec(ctx, query, args...)
 	return err
@@ -1574,13 +1673,227 @@ func (s *Store) InsertCostEntry(ctx context.Context, entry CostEntry) error {
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO cost_entries
 			(metering_entry_id, rate_id, tenant_id, project_id, user_id, resource_type, resource_id, meter_name,
-			 metered_value, cost_amount, currency, period_start, period_end)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			 metered_value, cost_amount, currency, period_start, period_end,
+			 catalog_item_uuid, billing_mode, catalog_rate_uuid, cost_type)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 	`, entry.MeteringEntryID, entry.RateID, entry.TenantID, entry.ProjectID, entry.UserID, entry.ResourceType,
 		entry.ResourceID, entry.MeterName, entry.MeteredValue, entry.CostAmount,
-		entry.Currency, entry.PeriodStart, entry.PeriodEnd)
+		entry.Currency, entry.PeriodStart, entry.PeriodEnd,
+		entry.CatalogItemUUID, entry.BillingMode, entry.CatalogRateUUID, entry.CostType)
 
 	return err
+}
+
+// ApplyMonthlyPresenceDelta atomically updates the monthly_sku_presence ledger
+// for a resource+SKU in billingMonth and returns the cost delta to emit:
+//   - net_quantity crosses 0 -> >0: emits +monthlyRate
+//   - net_quantity remains >0 and rate changed: emits (monthlyRate - chargedAmount)
+//   - net_quantity remains >0 and rate unchanged: emits 0
+//   - net_quantity drops to <=0 after prior charge: emits -chargedAmount (refund)
+func (s *Store) ApplyMonthlyPresenceDelta(
+	ctx context.Context,
+	key MonthlyPresenceKey,
+	deltaQty decimal.Decimal,
+	monthlyRate decimal.Decimal,
+	currency string,
+	rateUUID string,
+) (decimal.Decimal, error) {
+	monthStart := time.Date(key.BillingMonth.UTC().Year(), key.BillingMonth.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return decimal.Zero, fmt.Errorf("begin monthly presence tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Ensure row exists and lock it for update.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO monthly_sku_presence
+			(billing_month, tenant_id, resource_type, resource_id, catalog_item_uuid, net_quantity, charged_amount, currency, rate_uuid, updated_at)
+		VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $7, NOW())
+		ON CONFLICT (billing_month, tenant_id, resource_type, resource_id, catalog_item_uuid) DO NOTHING
+	`, monthStart, key.TenantID, key.ResourceType, key.ResourceID, key.CatalogItemUUID, currency, rateUUID); err != nil {
+		return decimal.Zero, fmt.Errorf("init monthly presence row: %w", err)
+	}
+
+	var curQty, curCharged decimal.Decimal
+	if err := tx.QueryRow(ctx, `
+		SELECT net_quantity, charged_amount
+		FROM monthly_sku_presence
+		WHERE billing_month = $1
+		  AND tenant_id = $2
+		  AND resource_type = $3
+		  AND resource_id = $4
+		  AND catalog_item_uuid = $5
+		FOR UPDATE
+	`, monthStart, key.TenantID, key.ResourceType, key.ResourceID, key.CatalogItemUUID).Scan(&curQty, &curCharged); err != nil {
+		return decimal.Zero, fmt.Errorf("lock monthly presence row: %w", err)
+	}
+
+	newQty := curQty.Add(deltaQty)
+	var targetCharge decimal.Decimal
+	if newQty.IsPositive() {
+		targetCharge = monthlyRate
+	} else {
+		targetCharge = decimal.Zero
+	}
+	chargeDelta := targetCharge.Sub(curCharged)
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE monthly_sku_presence
+		SET net_quantity = $6,
+		    charged_amount = $7,
+		    currency = $8,
+		    rate_uuid = $9,
+		    updated_at = NOW()
+		WHERE billing_month = $1
+		  AND tenant_id = $2
+		  AND resource_type = $3
+		  AND resource_id = $4
+		  AND catalog_item_uuid = $5
+	`, monthStart, key.TenantID, key.ResourceType, key.ResourceID, key.CatalogItemUUID,
+		newQty, targetCharge, currency, rateUUID); err != nil {
+		return decimal.Zero, fmt.Errorf("update monthly presence row: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return decimal.Zero, fmt.Errorf("commit monthly presence tx: %w", err)
+	}
+	return chargeDelta, nil
+}
+
+// CurrentMonthCostTotalsByTenant returns SUM(cost_amount) per tenant_id for
+// entries starting at or after monthStart.
+func (s *Store) CurrentMonthCostTotalsByTenant(ctx context.Context, monthStart time.Time) (map[string]decimal.Decimal, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT tenant_id, COALESCE(SUM(cost_amount), 0)
+		FROM cost_entries
+		WHERE period_start >= $1
+		GROUP BY tenant_id
+	`, monthStart.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("query current month cost totals: %w", err)
+	}
+	defer rows.Close()
+
+	totals := make(map[string]decimal.Decimal)
+	for rows.Next() {
+		var tenantID string
+		var total decimal.Decimal
+		if err := rows.Scan(&tenantID, &total); err != nil {
+			return nil, err
+		}
+		totals[tenantID] = total
+	}
+	return totals, rows.Err()
+}
+
+// CurrentMonthWalletAppliedByTenant returns SUM(wallet_applied) per tenant_id
+// for entries starting at or after monthStart.
+func (s *Store) CurrentMonthWalletAppliedByTenant(ctx context.Context, monthStart time.Time) (map[string]decimal.Decimal, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT tenant_id, COALESCE(SUM(wallet_applied), 0)
+		FROM cost_entries
+		WHERE period_start >= $1
+		GROUP BY tenant_id
+	`, monthStart.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("query current month wallet applied: %w", err)
+	}
+	defer rows.Close()
+
+	totals := make(map[string]decimal.Decimal)
+	for rows.Next() {
+		var tenantID string
+		var total decimal.Decimal
+		if err := rows.Scan(&tenantID, &total); err != nil {
+			return nil, err
+		}
+		totals[tenantID] = total
+	}
+	return totals, rows.Err()
+}
+
+// MarkCurrentMonthCostEntriesWalletApplied marks current-month cost entries for
+// tenantID as applied to the wallet after a rate_adjustment delta has been posted.
+func (s *Store) MarkCurrentMonthCostEntriesWalletApplied(ctx context.Context, tenantID string, monthStart time.Time) error {
+	_, err := s.db.Exec(ctx, `
+		UPDATE cost_entries
+		SET wallet_applied = cost_amount
+		WHERE tenant_id = $1 AND period_start >= $2
+	`, tenantID, monthStart.UTC())
+	return err
+}
+
+// ResetCurrentMonthRating clears current-month cost_entries and monthly_sku_presence
+// and resets rated_at = NULL on current-month metering_entries so the rater
+// recomputes them cleanly with fresh created_at timestamps. Closed months
+// (period_start < monthStart) are never modified.
+func (s *Store) ResetCurrentMonthRating(ctx context.Context, monthStart time.Time) (int64, error) {
+	ms := time.Date(monthStart.UTC().Year(), monthStart.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin reset current month tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `DELETE FROM cost_entries WHERE period_start >= $1`, ms); err != nil {
+		return 0, fmt.Errorf("delete current month cost_entries: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM monthly_sku_presence WHERE billing_month >= $1`, ms); err != nil {
+		return 0, fmt.Errorf("delete current month monthly_sku_presence: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE metering_entries SET rated_at = NULL WHERE period_start >= $1`, ms)
+	if err != nil {
+		return 0, fmt.Errorf("reset current month metering_entries rated_at: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit reset current month tx: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// RecordWalletRateAdjustment posts a signed rate_adjustment ledger row for the
+// net cost delta (newTotal - oldTotal) produced by current-month re-rating.
+// A positive costDelta decreases wallet balance; a negative costDelta refunds it.
+func (s *Store) RecordWalletRateAdjustment(ctx context.Context, walletID string, costDelta decimal.Decimal, reason string) (*WalletLedgerEntry, error) {
+	if costDelta.IsZero() {
+		return nil, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var newBalance decimal.Decimal
+	var currency string
+	err = tx.QueryRow(ctx, `
+		UPDATE wallets
+		SET balance = balance - $1, updated_at = NOW()
+		WHERE id = $2 AND lifecycle_state = 'active'
+		RETURNING balance, currency
+	`, costDelta, walletID).Scan(&newBalance, &currency)
+	if err != nil {
+		return nil, fmt.Errorf("rate adjustment on wallet %s: %w", walletID, err)
+	}
+
+	// Ledger amount is balance change: -costDelta (debit when cost increased, credit when decreased).
+	ledgerAmt := costDelta.Neg()
+	var entry WalletLedgerEntry
+	err = tx.QueryRow(ctx, `
+		INSERT INTO wallet_ledger_entries (wallet_id, entry_type, amount, balance_after, currency, reason)
+		VALUES ($1, 'rate_adjustment', $2, $3, $4, $5)
+		RETURNING id, wallet_id, entry_type, amount, balance_after, currency, reason, created_at
+	`, walletID, ledgerAmt, newBalance, currency, reason).Scan(
+		&entry.ID, &entry.WalletID, &entry.EntryType, &entry.Amount,
+		&entry.BalanceAfter, &entry.Currency, &entry.Reason, &entry.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &entry, tx.Commit(ctx)
 }
 
 // RateCount returns the number of rates in the table.

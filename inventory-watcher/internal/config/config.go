@@ -28,9 +28,13 @@ type Config struct {
 	ExportSharedSecret      string
 	ExportIncludeUserID     bool
 	DebugDashboard          bool
-	DisabledComponents map[string]bool
-	ReconcileEntities  map[string]bool
-	SplunkHECURL       string
+	DisabledComponents      map[string]bool
+	ReconcileEntities       map[string]bool
+	EnableCatalogReconciler bool
+	CatalogReconcileInterval time.Duration
+	KokuTenantSchema        string
+	KokuEventsProviderUUID  string
+	SplunkHECURL            string
 	SplunkHECToken     string
 	SplunkIndex        string
 	SplunkInterval     time.Duration
@@ -174,9 +178,13 @@ func Load() *Config {
 		ExportSharedSecret:      os.Getenv("EXPORT_SHARED_SECRET"),
 		ExportIncludeUserID:     envOrDefault("EXPORT_INCLUDE_USER_ID", "true") != "false",
 		DebugDashboard:          envOrDefault("DEBUG_DASHBOARD", "true") != "false",
-		DisabledComponents:      parseDisabledComponents(os.Getenv("DISABLE_COMPONENTS")),
-		ReconcileEntities:       parseReconcileEntities(os.Getenv("RECONCILE_ENTITIES")),
-		SplunkHECURL:            os.Getenv("SPLUNK_HEC_URL"),
+	DisabledComponents:       parseDisabledComponents(os.Getenv("DISABLE_COMPONENTS")),
+	ReconcileEntities:        parseReconcileEntities(os.Getenv("RECONCILE_ENTITIES")),
+	EnableCatalogReconciler:  os.Getenv("ENABLE_CATALOG_RECONCILER") == "true",
+	CatalogReconcileInterval: durationOrDefault("CATALOG_RECONCILE_INTERVAL", 5*time.Minute),
+	KokuTenantSchema:         strings.TrimSpace(os.Getenv("KOKU_TENANT_SCHEMA")),
+	KokuEventsProviderUUID:   strings.TrimSpace(os.Getenv("KOKU_EVENTS_PROVIDER_UUID")),
+	SplunkHECURL:             os.Getenv("SPLUNK_HEC_URL"),
 		SplunkHECToken:          os.Getenv("SPLUNK_HEC_TOKEN"),
 		SplunkIndex:             os.Getenv("SPLUNK_INDEX"),
 		SplunkInterval:          durationOrDefault("SPLUNK_INTERVAL", 10*time.Second),
@@ -247,7 +255,7 @@ func parseDisabledComponents(s string) map[string]bool {
 }
 
 func (c *Config) Validate() error {
-	osacNeeded := !c.ComponentDisabled("watcher") || !c.ComponentDisabled("reconciler")
+	osacNeeded := !c.ComponentDisabled("watcher") || !c.ComponentDisabled("reconciler") || c.EnableCatalogReconciler
 	if osacNeeded && c.OSACBaseURL == "" {
 		return fmt.Errorf("OSAC_BASE_URL is required (or disable watcher+reconciler via DISABLE_COMPONENTS)")
 	}

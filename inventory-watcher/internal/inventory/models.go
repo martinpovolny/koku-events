@@ -90,15 +90,17 @@ type BareMetalInstanceRecord struct {
 }
 
 type CatalogItemRecord struct {
-	CatalogItemID string    `json:"catalog_item_id"`
-	ItemType      string    `json:"item_type"`
-	Name          string    `json:"name"`
-	Title         string    `json:"title"`
-	Description   string    `json:"description"`
-	Template      string    `json:"template"`
-	Published     bool      `json:"published"`
-	Tenant        string    `json:"tenant"`
-	LastUpdated   time.Time `json:"last_updated"`
+	CatalogItemID string     `json:"catalog_item_id"`
+	ItemType      string     `json:"item_type"`
+	Name          string     `json:"name"`
+	Title         string     `json:"title"`
+	Description   string     `json:"description"`
+	Template      string     `json:"template"`
+	Published     bool       `json:"published"`
+	Tenant        string     `json:"tenant"`
+	OSACVersion   int32      `json:"osac_version"`
+	DeletedAt     *time.Time `json:"deleted_at,omitempty"`
+	LastUpdated   time.Time  `json:"last_updated"`
 }
 
 type InstanceTypeRecord struct {
@@ -133,6 +135,7 @@ type MeteringEntry struct {
 	UserID            string          `json:"user_id"`
 	InstanceType      string          `json:"instance_type"`
 	CatalogItem       string          `json:"catalog_item"`
+	Template          string          `json:"template,omitempty"`
 	Deployment        string          `json:"deployment,omitempty"`
 	ClusterID         string          `json:"cluster_id,omitempty"`
 	BillingDimensions json.RawMessage `json:"billing_dimensions,omitempty"`
@@ -184,7 +187,20 @@ type CostEntry struct {
 	PeriodStart     time.Time       `json:"period_start"`
 	PeriodEnd       time.Time       `json:"period_end"`
 	WalletApplied   decimal.Decimal `json:"wallet_applied"`
+	CatalogItemUUID string          `json:"catalog_item_uuid,omitempty"`
+	BillingMode     string          `json:"billing_mode,omitempty"`
+	CatalogRateUUID string          `json:"catalog_rate_uuid,omitempty"`
+	CostType        string          `json:"cost_type,omitempty"`
 	CreatedAt       time.Time       `json:"created_at,omitempty"`
+}
+
+// MonthlyPresenceKey uniquely identifies a resource's monthly presence SKU charge ledger row.
+type MonthlyPresenceKey struct {
+	BillingMonth    time.Time
+	TenantID        string
+	ResourceType    string
+	ResourceID      string
+	CatalogItemUUID string
 }
 
 // ExportDirtyDatesResult is returned by QueryExportDirtyDates (G1 / D9).
@@ -215,8 +231,10 @@ type DailyCostRollupRow struct {
 	Unit         string            `json:"unit"`
 	CostAmount   decimal.Decimal   `json:"cost_amount"`
 	Currency     string            `json:"currency"`
-	Tags         map[string]string `json:"tags"`
-	EntryCount   int64             `json:"entry_count"`
+	Tags            map[string]string `json:"tags"`
+	EntryCount      int64             `json:"entry_count"`
+	CatalogItemUUID *string           `json:"catalog_item_uuid,omitempty"`
+	BillingMode     *string           `json:"billing_mode,omitempty"`
 }
 
 type QuotaRecord struct {

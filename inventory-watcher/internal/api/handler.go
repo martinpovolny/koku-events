@@ -2479,6 +2479,7 @@ func (h *APIHandler) RegisterLegacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /rates", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ui/rates", http.StatusMovedPermanently)
 	})
+	mux.HandleFunc("GET /api/v1/export/catalog", h.GetExportCatalog)
 }
 
 // UpsertRuleRequest defines the payload for creating or updating a GoRules decision model.

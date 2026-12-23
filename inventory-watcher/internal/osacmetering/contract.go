@@ -139,14 +139,18 @@ func (d UsageData) InstanceType() string {
 	return d.BillingDimensions["host_type"]
 }
 
-// CatalogItem returns the catalog or template dimension if present.
+// CatalogItem returns the explicit catalog SKU dimension if present.
+// Per PRD-COST-8021 (F4), template-only workloads must NOT fall back to
+// billing_dimensions["template"] as a catalog SKU.
 func (d UsageData) CatalogItem() string {
 	if v := d.BillingDimensions["catalog"]; v != "" {
 		return v
 	}
-	if v := d.BillingDimensions["catalog_item"]; v != "" {
-		return v
-	}
+	return d.BillingDimensions["catalog_item"]
+}
+
+// Template returns the non-catalog OSAC template dimension if present (F4).
+func (d UsageData) Template() string {
 	return d.BillingDimensions["template"]
 }
 
@@ -211,6 +215,7 @@ func (n *NormalizedUsage) ToMeteringEntry() inventory.MeteringEntry {
 		UserID:            n.Envelope.Data.UserID(),
 		InstanceType:      n.Envelope.Data.InstanceType(),
 		CatalogItem:       n.Envelope.Data.CatalogItem(),
+		Template:          n.Envelope.Data.Template(),
 		Deployment:        n.Envelope.Data.Deployment(),
 		ClusterID:         n.Envelope.Data.ClusterID(),
 		BillingDimensions: n.Envelope.Data.BillingDimensionsJSON(),

@@ -157,7 +157,7 @@ func (h *APIHandler) GetExportDaily(w http.ResponseWriter, r *http.Request, para
 			"usage_date", "tenant_id", "tenant_name", "project_id", "project_name", "user_id",
 			"service", "meter", "catalog_item", "instance_type", "resource_id", "resource_name",
 			"cluster_id", "deployment", "cost_type", "usage_amount", "unit", "cost_amount",
-			"currency", "tags", "entry_count",
+			"currency", "tags", "entry_count", "catalog_item_uuid", "billing_mode",
 		})
 		for _, row := range rows {
 			tagsBytes, _ := json.Marshal(row.Tags)
@@ -183,6 +183,8 @@ func (h *APIHandler) GetExportDaily(w http.ResponseWriter, r *http.Request, para
 				csvFormulaSafe(row.Currency),
 				string(tagsBytes),
 				strconv.FormatInt(row.EntryCount, 10),
+				csvFormulaSafe(derefStr(row.CatalogItemUUID)),
+				csvFormulaSafe(derefStr(row.BillingMode)),
 			})
 		}
 		cw.Flush()
@@ -202,6 +204,31 @@ func (h *APIHandler) GetExportDaily(w http.ResponseWriter, r *http.Request, para
 			}
 		}
 	}
+}
+
+// GetExportCatalog serves the D12 separated-DB fallback snapshot of OSAC
+// catalog items (including tombstones so Koku can run explicit ordered deletes).
+func (h *APIHandler) GetExportCatalog(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	items, err := h.store.ListCatalogItemsIncludingDeleted(r.Context())
+	if err != nil {
+		h.logger.Error("export catalog query failed", "error", err)
+		writeErrorJSON(w, "catalog export query failed", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"catalog": map[string]string{
+			"source":      "osac",
+			"external_id": "osac-default",
+			"name":        "OSAC Catalog",
+		},
+		"count": len(items),
+		"items": items,
+	})
 }
 
 func parseExportDates(raw string) ([]string, error) {

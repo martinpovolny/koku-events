@@ -13,12 +13,13 @@ import (
 )
 
 type Reconciler struct {
-	client   *osac.Client
-	store    *inventory.Store
-	watcher  *watcher.Watcher
-	interval time.Duration
-	entities map[string]bool
-	logger   *slog.Logger
+	client          *osac.Client
+	store           *inventory.Store
+	watcher         *watcher.Watcher
+	interval        time.Duration
+	entities        map[string]bool
+	onCatalogSynced func(ctx context.Context)
+	logger          *slog.Logger
 }
 
 func New(client *osac.Client, store *inventory.Store, w *watcher.Watcher, interval time.Duration, logger *slog.Logger) *Reconciler {
@@ -35,6 +36,11 @@ func New(client *osac.Client, store *inventory.Store, w *watcher.Watcher, interv
 // When empty, "all", or "*", all supported entities are processed.
 func (r *Reconciler) SetEntities(entities map[string]bool) {
 	r.entities = entities
+}
+
+// SetOnCatalogSynced registers a callback executed after catalog item reconciliation.
+func (r *Reconciler) SetOnCatalogSynced(fn func(ctx context.Context)) {
+	r.onCatalogSynced = fn
 }
 
 // IsEntityEnabled reports whether the named entity is enabled for reconciliation.
@@ -391,13 +397,18 @@ func (r *Reconciler) reconcileInstanceTypes(ctx context.Context) {
 
 func (r *Reconciler) reconcileCatalogItems(ctx context.Context) {
 	total := 0
+	totalDeleted := 0
+	anySuccess := false
 
 	syncCatalog := func(itemType string, items []osac.CatalogItem, err error) {
 		if err != nil {
 			r.logger.Error("failed to list catalog items", "type", itemType, "error", err)
 			return
 		}
+		anySuccess = true
+		activeIDs := make([]string, 0, len(items))
 		for _, ci := range items {
+			activeIDs = append(activeIDs, ci.ID)
 			if err := r.store.UpsertCatalogItem(ctx, inventory.CatalogItemRecord{
 				CatalogItemID: ci.ID,
 				ItemType:      itemType,
@@ -407,9 +418,18 @@ func (r *Reconciler) reconcileCatalogItems(ctx context.Context) {
 				Template:      ci.Template,
 				Published:     ci.Published,
 				Tenant:        ci.Metadata.Tenant,
+				OSACVersion:   ci.Metadata.Version,
 			}); err != nil {
 				r.logger.Error("failed to upsert catalog item", "id", ci.ID, "type", itemType, "error", err)
 			}
+		}
+		// Only tombstone missing items when the OSAC List call succeeded.
+		deletedIDs, delErr := r.store.MarkMissingCatalogItemsDeleted(ctx, itemType, activeIDs)
+		if delErr != nil {
+			r.logger.Error("failed to mark missing catalog items deleted", "type", itemType, "error", delErr)
+		} else if len(deletedIDs) > 0 {
+			totalDeleted += len(deletedIDs)
+			r.logger.Info("tombstoned deleted OSAC catalog items", "type", itemType, "count", len(deletedIDs))
 		}
 		total += len(items)
 	}
@@ -421,5 +441,8 @@ func (r *Reconciler) reconcileCatalogItems(ctx context.Context) {
 	items, err = r.client.ListBareMetalInstanceCatalogItems(ctx)
 	syncCatalog("bare_metal_instance", items, err)
 
-	r.logger.Info("reconciled catalog items", "count", total)
+	r.logger.Info("reconciled catalog items", "count", total, "deleted", totalDeleted)
+	if anySuccess && r.onCatalogSynced != nil {
+		r.onCatalogSynced(ctx)
+	}
 }

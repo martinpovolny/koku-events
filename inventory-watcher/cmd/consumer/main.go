@@ -19,6 +19,7 @@ import (
 
 	"github.com/osac-project/cost-event-consumer/internal/api"
 	"github.com/osac-project/cost-event-consumer/internal/authn"
+	"github.com/osac-project/cost-event-consumer/internal/catalogsync"
 	"github.com/osac-project/cost-event-consumer/internal/config"
 	"github.com/osac-project/cost-event-consumer/internal/custommetrics"
 	"github.com/osac-project/cost-event-consumer/internal/inventory"
@@ -96,23 +97,12 @@ func main() {
 	rt.SetRuleEngine(re)
 	logger.Info("rule engine enabled", "source", "database")
 
-	var w *watcher.Watcher
-	var r *reconciler.Reconciler
-
-	osacNeeded := !cfg.ComponentDisabled("watcher") || !cfg.ComponentDisabled("reconciler")
-	if osacNeeded {
-		osacClient, err := osac.NewClient(cfg.OSACBaseURL, cfg.OSACToken, cfg.OSACCACert, logger)
-		if err != nil {
-			logger.Error("failed to create OSAC client", "error", err)
-			os.Exit(1)
-		}
-		if cfg.OSACGRPCAddress != "" {
-			osacClient.SetGRPCAddress(cfg.OSACGRPCAddress)
-		}
-		w = watcher.New(osacClient, store, m, logger)
-		r = reconciler.New(osacClient, store, w, cfg.ReconcileInterval, logger)
-		r.SetEntities(cfg.ReconcileEntities)
+	catSyncer, catRates := setupCatalogIntegration(cfg, pool, logger)
+	if catRates != nil {
+		rt.SetCatalogRateProvider(catRates)
 	}
+
+	w, r, catalogRec := setupOSACComponents(cfg, store, m, catSyncer, logger)
 
 	logger.Info("starting cost-event-consumer",
 		"osac_url", cfg.OSACBaseURL,
@@ -139,6 +129,18 @@ func main() {
 	}
 	if r != nil {
 		startComponent("reconciler", func() error { return r.Run(ctx) })
+	}
+	if catalogRec != nil {
+		g.Go(safeGo(logger, "catalog-reconciler", func() error { return catalogRec.Run(ctx) }))
+	}
+	if catRates != nil && !cfg.ComponentDisabled("rating") {
+		g.Go(safeGo(logger, "catalog-rate-listener", func() error {
+			return catRates.RunListener(ctx, func(cbCtx context.Context) {
+				if err := rt.RerateCurrentMonth(cbCtx); err != nil {
+					logger.Error("current-month catalog re-rating failed", "error", err)
+				}
+			})
+		}))
 	}
 	startComponent("metering", func() error { return m.Run(ctx) })
 	startComponent("rating", func() error { return rt.Run(ctx) })
@@ -358,6 +360,70 @@ func panicRecovery(logger *slog.Logger, next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+func setupCatalogIntegration(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) (*catalogsync.Syncer, *rating.CatalogRateProvider) {
+	if cfg.KokuTenantSchema == "" {
+		return nil, nil
+	}
+	catSyncer := catalogsync.New(pool, cfg.KokuTenantSchema, logger)
+	catRates := rating.NewCatalogRateProvider(pool, cfg.KokuTenantSchema, cfg.KokuEventsProviderUUID, logger)
+	logger.Info("shared-PG Koku catalog integration enabled",
+		"koku_schema", cfg.KokuTenantSchema,
+		"provider_uuid", cfg.KokuEventsProviderUUID)
+	return catSyncer, catRates
+}
+
+func setupOSACComponents(
+	cfg *config.Config,
+	store *inventory.Store,
+	m *metering.Meter,
+	catSyncer *catalogsync.Syncer,
+	logger *slog.Logger,
+) (*watcher.Watcher, *reconciler.Reconciler, *reconciler.Reconciler) {
+	osacNeeded := !cfg.ComponentDisabled("watcher") || !cfg.ComponentDisabled("reconciler") || cfg.EnableCatalogReconciler
+	if !osacNeeded {
+		return nil, nil, nil
+	}
+	osacClient, err := osac.NewClient(cfg.OSACBaseURL, cfg.OSACToken, cfg.OSACCACert, logger)
+	if err != nil {
+		logger.Error("failed to create OSAC client", "error", err)
+		os.Exit(1)
+	}
+	if cfg.OSACGRPCAddress != "" {
+		osacClient.SetGRPCAddress(cfg.OSACGRPCAddress)
+	}
+	syncHook := func(syncCtx context.Context) {
+		if catSyncer == nil {
+			return
+		}
+		res, syncErr := catSyncer.SyncFromStore(syncCtx, store)
+		if syncErr != nil {
+			logger.Error("failed to sync OSAC catalog items to Koku schema", "schema", cfg.KokuTenantSchema, "error", syncErr)
+			return
+		}
+		logger.Info("synced OSAC catalog items to Koku schema",
+			"schema", cfg.KokuTenantSchema,
+			"upserted", res.Upserted,
+			"deleted", res.Deleted,
+			"rates_removed", res.RatesRemoved,
+			"collisions", res.Collisions)
+	}
+
+	var w *watcher.Watcher
+	var r, catalogRec *reconciler.Reconciler
+	if !cfg.ComponentDisabled("watcher") || !cfg.ComponentDisabled("reconciler") {
+		w = watcher.New(osacClient, store, m, logger)
+		r = reconciler.New(osacClient, store, w, cfg.ReconcileInterval, logger)
+		r.SetEntities(cfg.ReconcileEntities)
+		r.SetOnCatalogSynced(syncHook)
+	}
+	if cfg.EnableCatalogReconciler && cfg.ComponentDisabled("reconciler") {
+		catalogRec = reconciler.New(osacClient, store, nil, cfg.CatalogReconcileInterval, logger)
+		catalogRec.SetEntities(map[string]bool{"catalog_items": true})
+		catalogRec.SetOnCatalogSynced(syncHook)
+	}
+	return w, r, catalogRec
 }
 
 func parseLogLevel(s string) slog.Level {

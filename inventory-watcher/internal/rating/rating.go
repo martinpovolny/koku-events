@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -17,15 +18,23 @@ import (
 // Rater periodically processes unrated metering entries, looks up applicable
 // rates, and produces cost entries.
 type Rater struct {
-	store    *inventory.Store
-	interval time.Duration
-	batch    int
-	logger   *slog.Logger
-	rules    *ruleengine.Engine
+	store        *inventory.Store
+	interval     time.Duration
+	batch        int
+	logger       *slog.Logger
+	rules        *ruleengine.Engine
+	catalogRates *CatalogRateProvider
+	mu           sync.Mutex
 }
 
 func (r *Rater) SetRuleEngine(engine *ruleengine.Engine) {
 	r.rules = engine
+}
+
+// SetCatalogRateProvider attaches a Koku v1_effective_catalog_rates provider
+// so catalog-SKU metering entries are rated using Koku Price Lists (PRD-COST-8021).
+func (r *Rater) SetCatalogRateProvider(p *CatalogRateProvider) {
+	r.catalogRates = p
 }
 
 func New(store *inventory.Store, interval time.Duration, batchSize int, logger *slog.Logger) *Rater {
@@ -54,25 +63,91 @@ func (r *Rater) SweepOnce(ctx context.Context) {
 	r.sweep(ctx)
 }
 
+// RerateCurrentMonth recalculates only the current UTC month (period_start >=
+// 1st of current UTC month) after catalog or price-list rate changes, preserving
+// all closed months verbatim and posting a net rate_adjustment wallet delta (R8 / F5).
+func (r *Rater) RerateCurrentMonth(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now().UTC()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+
+	oldApplied, err := r.store.CurrentMonthWalletAppliedByTenant(ctx, monthStart)
+	if err != nil {
+		return fmt.Errorf("snapshot prior wallet_applied: %w", err)
+	}
+
+	resetCount, err := r.store.ResetCurrentMonthRating(ctx, monthStart)
+	if err != nil {
+		return fmt.Errorf("reset current month rating: %w", err)
+	}
+
+	// Re-rate all current-month entries (including previously unrated ones) without
+	// triggering DeductWallets, which would double-deduct already-applied balances.
+	r.sweepLocked(ctx, false)
+
+	newTotals, err := r.store.CurrentMonthCostTotalsByTenant(ctx, monthStart)
+	if err != nil {
+		return fmt.Errorf("query post-rerate totals: %w", err)
+	}
+
+	tenants := make(map[string]struct{}, len(oldApplied)+len(newTotals))
+	for t := range oldApplied {
+		tenants[t] = struct{}{}
+	}
+	for t := range newTotals {
+		tenants[t] = struct{}{}
+	}
+
+	adjusted := 0
+	for tenantID := range tenants {
+		wallet, wErr := r.store.GetWalletForTenant(ctx, tenantID)
+		if wErr != nil || wallet == nil || wallet.LifecycleState != "active" {
+			continue
+		}
+		delta := newTotals[tenantID].Sub(oldApplied[tenantID])
+		if !delta.IsZero() {
+			if _, adjErr := r.store.RecordWalletRateAdjustment(
+				ctx, wallet.ID, delta, "current-month catalog rate recalculation",
+			); adjErr != nil {
+				r.logger.Error("wallet rate adjustment failed",
+					"tenant", tenantID, "wallet", wallet.ID, "delta", delta, "error", adjErr)
+				continue
+			}
+			adjusted++
+		}
+		if markErr := r.store.MarkCurrentMonthCostEntriesWalletApplied(ctx, tenantID, monthStart); markErr != nil {
+			r.logger.Error("mark wallet_applied after rerate failed", "tenant", tenantID, "error", markErr)
+		}
+	}
+
+	r.logger.Info("current-month re-rating complete",
+		"month_start", monthStart.Format("2006-01-02"),
+		"entries_reset", resetCount,
+		"wallets_adjusted", adjusted)
+	return nil
+}
+
 func (r *Rater) sweep(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sweepLocked(ctx, true)
+}
+
+func (r *Rater) sweepLocked(ctx context.Context, runWalletDeductions bool) {
 	start := time.Now()
 	totalRated, totalSkipped := 0, 0
 
-	// Loop until the unrated queue is drained. This prevents the ticker
-	// interval from acting as a throughput cap: at 500 entries/20s = 25/s,
-	// the rater falls behind any sustained load above that. Now each tick
-	// processes as many batches as needed to clear the backlog.
-	//
-	// Housekeeping (threshold evaluation, wallet deduction) runs only after
-	// the queue is empty to avoid adding latency mid-backlog.
-	now := time.Now().UTC()
-	allRates, err := r.store.AllActiveRates(ctx, now)
+	// Fetch all classic rate rows once per sweep and resolve per entry using
+	// me.PeriodStart (UTC) so backdated entries match their usage-date validity
+	// window rather than wall-clock time.Now() (F5).
+	allRates, err := r.store.AllRates(ctx)
 	if err != nil {
 		r.logger.Error("failed to fetch rates", "error", err)
 		metrics.RatingSweepErrors.Inc()
 		return
 	}
-	rateIndex := buildRateIndex(allRates)
 
 	if r.rules != nil {
 		if reloaded, err := r.rules.ReloadIfChanged(ctx); err != nil {
@@ -105,7 +180,29 @@ func (r *Rater) sweep(ctx context.Context) {
 		var ratedIDs []int64
 
 		for _, me := range entries {
-			rate := matchRate(rateIndex, me.TenantID, me.CatalogItem, me.InstanceType, me.ResourceType, me.MeterName)
+			lookupAt := me.PeriodStart.UTC()
+			if lookupAt.IsZero() {
+				lookupAt = time.Now().UTC()
+			}
+
+			// 1. Catalog SKU rate lookup (PRD-COST-8021) takes precedence for eligible
+			//    resource+meter pairs when a winning Price List rates the SKU.
+			if r.catalogRates != nil && me.CatalogItem != "" {
+				if objType, eligible := catalogObjectTypeForEntry(me.ResourceType, me.MeterName); eligible {
+					if catRate := r.catalogRates.Lookup(lookupAt, me.CatalogItem, me.TenantID, objType); catRate != nil {
+						ce, ok := r.rateWithCatalogSKU(ctx, me, catRate)
+						if ok {
+							costEntries = append(costEntries, ce)
+							ratedIDs = append(ratedIDs, me.ID)
+							metrics.CostEntriesCreated.WithLabelValues(me.ResourceType, catRate.CostType).Inc()
+							continue
+						}
+					}
+				}
+			}
+
+			// 2. Classic rate lookup effective at me.PeriodStart (F5 fix).
+			rate := matchRateAt(allRates, me.TenantID, me.CatalogItem, me.InstanceType, me.ResourceType, me.MeterName, lookupAt)
 			if rate == nil {
 				totalSkipped++
 				ratedIDs = append(ratedIDs, me.ID)
@@ -165,6 +262,7 @@ func (r *Rater) sweep(ctx context.Context) {
 				Currency:        rate.Currency,
 				PeriodStart:     me.PeriodStart,
 				PeriodEnd:       me.PeriodEnd,
+				CostType:        rate.CostType,
 			})
 			ratedIDs = append(ratedIDs, me.ID)
 			metrics.CostEntriesCreated.WithLabelValues(me.ResourceType, rate.CostType).Inc()
@@ -183,7 +281,6 @@ func (r *Rater) sweep(ctx context.Context) {
 		}
 
 		totalRated += len(costEntries)
-		totalSkipped += 0 // already counted above
 
 		// If we got fewer than a full batch, queue is now empty.
 		if len(entries) < r.batch {
@@ -197,7 +294,119 @@ func (r *Rater) sweep(ctx context.Context) {
 
 	// Housekeeping only when queue is clear — avoids adding latency mid-backlog.
 	r.evaluateThresholds(ctx)
-	r.DeductWallets(ctx)
+	if runWalletDeductions {
+		r.DeductWallets(ctx)
+	}
+}
+
+func catalogObjectTypeForEntry(resourceType, meterName string) (string, bool) {
+	switch resourceType {
+	case "compute_instance":
+		if meterName == "compute" || meterName == "vm_uptime_seconds" {
+			return "VM", true
+		}
+	case "bare_metal_instance", "bare_metal":
+		// Per PRD-COST-8021 resolved decision: bare-metal node presence is driven by allocation > 0.
+		if meterName == "allocation" {
+			return "node", true
+		}
+	case "cluster_order", "cluster":
+		if meterName == "control_plane" {
+			return "cluster", true
+		}
+	}
+	return "", false
+}
+
+func (r *Rater) rateWithCatalogSKU(ctx context.Context, me inventory.MeteringEntry, catRate *EffectiveCatalogRate) (inventory.CostEntry, bool) {
+	qty := decimal.NewFromFloat(me.Value)
+	var cost decimal.Decimal
+	var billingMode string
+
+	switch catRate.Measurement {
+	case "hour":
+		perSec := catRate.Rate.Div(decimal.NewFromInt(3600))
+		if catRate.PerSecondRate != nil {
+			perSec = *catRate.PerSecondRate
+		}
+		cost = qty.Mul(perSec)
+		billingMode = "hourly"
+	case "month":
+		u := me.PeriodStart.UTC()
+		monthStart := time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
+		delta, err := r.store.ApplyMonthlyPresenceDelta(
+			ctx,
+			inventory.MonthlyPresenceKey{
+				BillingMonth:    monthStart,
+				TenantID:        me.TenantID,
+				ResourceType:    me.ResourceType,
+				ResourceID:      me.ResourceID,
+				CatalogItemUUID: catRate.CatalogItemUUID,
+			},
+			qty,
+			catRate.Rate,
+			catRate.Currency,
+			catRate.RateUUID,
+		)
+		if err != nil {
+			r.logger.Error("monthly SKU presence update failed",
+				"resource_id", me.ResourceID, "catalog_item_uuid", catRate.CatalogItemUUID, "error", err)
+			return inventory.CostEntry{}, false
+		}
+		cost = delta
+		billingMode = "monthly_presence"
+	default:
+		return inventory.CostEntry{}, false
+	}
+
+	costType := catRate.CostType
+	if costType == "" {
+		costType = "Infrastructure"
+	}
+	curr := catRate.Currency
+	if curr == "" {
+		curr = "USD"
+	}
+
+	return inventory.CostEntry{
+		MeteringEntryID: me.ID,
+		RateID:          0,
+		TenantID:        me.TenantID,
+		ProjectID:       me.ProjectID,
+		UserID:          me.UserID,
+		ResourceType:    me.ResourceType,
+		ResourceID:      me.ResourceID,
+		MeterName:       me.MeterName,
+		MeteredValue:    me.Value,
+		CostAmount:      cost,
+		Currency:        curr,
+		PeriodStart:     me.PeriodStart,
+		PeriodEnd:       me.PeriodEnd,
+		CatalogItemUUID: catRate.CatalogItemUUID,
+		BillingMode:     billingMode,
+		CatalogRateUUID: catRate.RateUUID,
+		CostType:        costType,
+	}, true
+}
+
+func matchRateAt(allRates []inventory.RateRecord, tenantID, catalogItem, instanceType, resourceType, meterName string, at time.Time) *inventory.RateRecord {
+	active := make([]inventory.RateRecord, 0, 8)
+	for _, r := range allRates {
+		if r.ResourceType != resourceType || r.MeterName != meterName {
+			continue
+		}
+		if r.EffectiveFrom.After(at) {
+			continue
+		}
+		if r.EffectiveTo != nil && !r.EffectiveTo.After(at) {
+			continue
+		}
+		active = append(active, r)
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	return matchRate(buildRateIndex(active), tenantID, catalogItem, instanceType, resourceType, meterName)
 }
 
 // evalRuleRate evaluates a specific GoRules decision model bound to a rate card.

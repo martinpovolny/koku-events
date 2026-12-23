@@ -147,6 +147,9 @@ func (s *Store) QueryExportDailyRollups(ctx context.Context, dates []string, ten
 				ce.meter_name AS meter,
 				NULLIF(ce.resource_id, '') AS resource_id,
 				ce.rate_id,
+				NULLIF(ce.cost_type, '') AS ce_cost_type,
+				NULLIF(ce.catalog_item_uuid, '') AS catalog_item_uuid,
+				NULLIF(ce.billing_mode, '') AS billing_mode,
 				ce.currency,
 				NULLIF(me.catalog_item, '') AS me_catalog_item,
 				NULLIF(me.instance_type, '') AS me_instance_type,
@@ -163,7 +166,7 @@ func (s *Store) QueryExportDailyRollups(ctx context.Context, dates []string, ten
 			  AND ce.period_start < $4
 			  AND (ce.period_start AT TIME ZONE 'UTC')::date = ANY($1::date[])
 			  AND ($2 = '' OR ce.tenant_id = $2)
-			GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+			GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
 		)
 		SELECT
 			d.usage_date::text,
@@ -180,13 +183,15 @@ func (s *Store) QueryExportDailyRollups(ctx context.Context, dates []string, ten
 			NULLIF(COALESCE(NULLIF(ici.name, ''), NULLIF(icl.name, ''), NULLIF(ibm.name, ''), NULLIF(im.name, ''), NULLIF(im.model_name, ''), ''), '') AS resource_name,
 			NULLIF(COALESCE(d.me_cluster_id, NULLIF(ici.cluster_id, ''), NULLIF(icl.cluster_id, ''), CASE WHEN d.service IN ('cluster_order', 'cluster') THEN d.resource_id ELSE '' END, ''), '') AS cluster_id,
 			d.deployment,
-			COALESCE(NULLIF(r.cost_type, ''), 'Infrastructure') AS cost_type,
+			COALESCE(d.ce_cost_type, NULLIF(r.cost_type, ''), 'Infrastructure') AS cost_type,
 			SUM(d.usage_amount) AS usage_amount,
 			d.unit,
 			SUM(d.cost_amount) AS cost_amount,
 			d.currency,
 			%s AS tags,
-			SUM(d.entry_count)::bigint AS entry_count
+			SUM(d.entry_count)::bigint AS entry_count,
+			d.catalog_item_uuid,
+			d.billing_mode
 		FROM ce_day d
 		LEFT JOIN rates r ON r.id = d.rate_id
 		LEFT JOIN inventory_tenant it ON it.tenant_id = d.tenant_id
@@ -208,8 +213,8 @@ func (s *Store) QueryExportDailyRollups(ctx context.Context, dates []string, ten
 			d.resource_id,
 			NULLIF(COALESCE(NULLIF(ici.name, ''), NULLIF(icl.name, ''), NULLIF(ibm.name, ''), NULLIF(im.name, ''), NULLIF(im.model_name, ''), ''), ''),
 			NULLIF(COALESCE(d.me_cluster_id, NULLIF(ici.cluster_id, ''), NULLIF(icl.cluster_id, ''), CASE WHEN d.service IN ('cluster_order', 'cluster') THEN d.resource_id ELSE '' END, ''), ''),
-			d.deployment, COALESCE(NULLIF(r.cost_type, ''), 'Infrastructure'),
-			d.unit, d.currency, %s
+			d.deployment, COALESCE(d.ce_cost_type, NULLIF(r.cost_type, ''), 'Infrastructure'),
+			d.unit, d.currency, %s, d.catalog_item_uuid, d.billing_mode
 		%s
 	`, userSelect, tagsExpr, tagsExpr, orderBy)
 
@@ -227,7 +232,7 @@ func (s *Store) QueryExportDailyRollups(ctx context.Context, dates []string, ten
 			&r.UsageDate, &r.TenantID, &r.TenantName, &r.ProjectID, &r.ProjectName, &r.UserID,
 			&r.Service, &r.Meter, &r.CatalogItem, &r.InstanceType, &r.ResourceID, &r.ResourceName,
 			&r.ClusterID, &r.Deployment, &r.CostType, &r.UsageAmount, &r.Unit, &r.CostAmount,
-			&r.Currency, &tagsRaw, &r.EntryCount,
+			&r.Currency, &tagsRaw, &r.EntryCount, &r.CatalogItemUUID, &r.BillingMode,
 		); err != nil {
 			return nil, fmt.Errorf("scan daily cost rollup: %w", err)
 		}
